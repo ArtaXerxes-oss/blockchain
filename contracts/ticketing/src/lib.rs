@@ -2141,6 +2141,7 @@ impl TicketingContract {
         ticket_id: u64,
         seat: String,
     ) -> Result<(), Error> {
+        Self::extend_instance_ttl(&env);
         organizer.require_auth();
         Self::require_not_paused(&env)?;
         let mut ticket = Self::get_ticket_inner(&env, ticket_id)?;
@@ -2372,17 +2373,28 @@ impl TicketingContract {
     /// integer division (truncating toward zero / rounding down). When the
     /// intermediate product is not evenly divisible by 10_000, fractional
     /// amounts round down so the effective cap never exceeds the nominal cap.
+    ///
+    /// `listing_expires_at` is an optional ledger timestamp after which the
+    /// listing automatically returns the ticket to `Valid` (issue #731),
+    /// keeping stale listings off the marketplace. `None` leaves the listing
+    /// live until it is cancelled or the resale cutoff closes it.
     pub fn list_for_resale(
         env: Env,
         owner: Address,
         ticket_id: u64,
         price: i128,
+        listing_expires_at: Option<u64>,
     ) -> Result<(), Error> {
         Self::extend_instance_ttl(&env);
         owner.require_auth();
         Self::require_not_paused(&env)?;
         if price <= 0 {
             return Err(Error::InvalidPrice);
+        }
+        if let Some(expires) = listing_expires_at {
+            if expires <= env.ledger().timestamp() {
+                return Err(Error::InvalidExpiry);
+            }
         }
         let mut ticket = Self::get_ticket_inner(&env, ticket_id)?;
         if ticket.owner != owner {
@@ -2401,6 +2413,7 @@ impl TicketingContract {
         ticket.resale_price = price;
         Self::remove_gift_claim(&env, ticket_id);
         Self::save_ticket(&env, ticket_id, &ticket);
+        Self::set_listing_expiry(&env, ticket_id, listing_expires_at);
         TicketListed {
             ticket_id,
             owner,
@@ -3185,8 +3198,8 @@ impl TicketingContract {
     /// this after `ends_at`. The highest bidder receives the ticket, and the
     /// contract pays the royalty and the seller's share out of the bid it holds.
     /// With no bids the ticket goes back to valid. If the ticket was revoked
-    /// while the auction ran, the highest bid is refunded and the ticket stays
-    /// revoked.
+    /// while the auction ran, or the event was cancelled, the highest bid is
+    /// refunded and no ticket moves (issue #682).
     ///
     /// # Errors
     ///
@@ -3200,10 +3213,12 @@ impl TicketingContract {
             return Err(Error::AuctionNotEnded);
         }
         let event = Self::get_event_inner(&env, ticket.event_id)?;
-        Self::ensure_not_cancelled(&event)?;
         let token_address = Self::payment_token_for_event(&env, &event)?;
         let bid = auction.highest_bid;
         let listed = ticket.status == TicketStatus::Resale;
+        // A cancelled event cannot settle into a sale; settlement still runs so
+        // escrowed bids are returned instead of remaining locked (issue #682).
+        let cancelled = event.cancelled;
 
         // --- effects: close the auction and settle the ticket before any transfer. ---
         env.storage()
@@ -3211,7 +3226,7 @@ impl TicketingContract {
             .remove(&DataKey::Auction(ticket_id));
         Self::adjust_resale_funds(&env, &auction.token, -bid);
         match &auction.highest_bidder {
-            Some(winner) if listed => {
+            Some(winner) if listed && !cancelled => {
                 let seller = ticket.owner.clone();
                 let fee_bps = Self::platform_fee_bps_internal(&env);
                 let (royalty, platform_fee, seller_amount) =
@@ -3274,12 +3289,18 @@ impl TicketingContract {
                 // .publish(&env);
             }
             Some(bidder) => {
-                // Revoked while bidding ran: no ticket moves, so return the bid.
+                // Revoked while bidding ran, or the event was cancelled: no
+                // ticket moves, so return the bid (issue #682).
                 token::Client::new(&env, &auction.token).transfer(
                     &env.current_contract_address(),
                     bidder,
                     &bid,
                 );
+                if listed {
+                    ticket.status = TicketStatus::Valid;
+                    ticket.resale_price = 0;
+                    Self::save_ticket(&env, ticket_id, &ticket);
+                }
             }
             None if listed => {
                 ticket.status = TicketStatus::Valid;
@@ -3977,7 +3998,19 @@ impl TicketingContract {
             .persistent()
             .get(&DataKey::Ticket(ticket_id))
             .ok_or(Error::TicketNotFound)?;
-        StoredTicket::unpack(stored)
+        let mut ticket = StoredTicket::unpack(stored)?;
+        // Issue #731: an expired resale listing returns the ticket to Valid so
+        // stale listings leave the marketplace. Auctions are unaffected because
+        // they hold `resale_price == 0`.
+        if ticket.status == TicketStatus::Resale
+            && ticket.resale_price > 0
+            && Self::listing_expired(env, ticket_id)
+        {
+            ticket.status = TicketStatus::Valid;
+            ticket.resale_price = 0;
+            Self::save_ticket(env, ticket_id, &ticket);
+        }
+        Ok(ticket)
     }
 
     fn increment_tickets_issued(env: &Env, event_id: u64, amount: u64) {
@@ -4215,6 +4248,42 @@ impl TicketingContract {
         env.storage()
             .persistent()
             .extend_ttl(&key, LEDGER_THRESHOLD, LEDGER_BUMP);
+        // A ticket that is no longer a live fixed-price listing has no expiry.
+        if ticket.status != TicketStatus::Resale || ticket.resale_price == 0 {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::ListingExpiry(ticket_id));
+        }
+    }
+
+    /// Records or clears the optional expiry of a fixed-price resale listing
+    /// (issue #731).
+    fn set_listing_expiry(env: &Env, ticket_id: u64, listing_expires_at: Option<u64>) {
+        let key = DataKey::ListingExpiry(ticket_id);
+        match listing_expires_at {
+            Some(expires) => {
+                env.storage().persistent().set(&key, &expires);
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, LEDGER_THRESHOLD, LEDGER_BUMP);
+            }
+            None => {
+                env.storage().persistent().remove(&key);
+            }
+        }
+    }
+
+    /// True when a fixed-price listing's `listing_expires_at` has passed
+    /// (issue #731). Listings without an expiry never expire this way.
+    fn listing_expired(env: &Env, ticket_id: u64) -> bool {
+        match env
+            .storage()
+            .persistent()
+            .get::<_, u64>(&DataKey::ListingExpiry(ticket_id))
+        {
+            Some(expires_at) => env.ledger().timestamp() >= expires_at,
+            None => false,
+        }
     }
 
     /// Moves a ticket to `to` after checking that `from` owns it. Shared by

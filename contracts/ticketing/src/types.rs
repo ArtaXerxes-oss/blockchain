@@ -507,6 +507,10 @@ pub enum DataKey {
     /// Collection symbol returned by SEP-50 `symbol`, set by the admin (issue #505).
     /// Instance storage, so it shares the contract's TTL.
     CollectionSymbol,
+    /// Optional resale-listing expiry, keyed by ticket id (issue #731). Once
+    /// the timestamp passes, the listing returns the ticket to `Valid`.
+    /// Absent means the listing stays live until cancelled or the resale cutoff.
+    ListingExpiry(u64),
     /// Cumulative primary-sale revenue for an event (issue #733). Sum of
     /// `original_price` at mint time. Absent means zero.
     EventRevenue(u64),
